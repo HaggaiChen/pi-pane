@@ -208,6 +208,114 @@ function isStructural(line) {
 	);
 }
 
+function scanTableRow(line) {
+	const text = line.replace(/^ {0,3}/, "").trim();
+	const cells = [];
+	let current = "";
+	let inCode = false;
+	let codeMarker = "";
+	let hasPipe = false;
+	let endedWithPipe = false;
+	const startedWithPipe = text.startsWith("|");
+	for (let i = 0; i < text.length; ) {
+		if (!inCode && text[i] === "\\") {
+			if (text[i + 1] === "|") current += "|";
+			else if (text[i + 1]) current += text[i] + text[i + 1];
+			else current += text[i];
+			i += text[i + 1] ? 2 : 1;
+			endedWithPipe = false;
+			continue;
+		}
+		if (text[i] === "`") {
+			const run = text.slice(i).match(/^`+/)[0];
+			if (!inCode) {
+				inCode = true;
+				codeMarker = run;
+			} else if (run === codeMarker) {
+				inCode = false;
+				codeMarker = "";
+			}
+			current += run;
+			i += run.length;
+			endedWithPipe = false;
+			continue;
+		}
+		if (!inCode && text[i] === "|") {
+			cells.push(current.trim());
+			current = "";
+			hasPipe = true;
+			endedWithPipe = true;
+			i += 1;
+			continue;
+		}
+		current += text[i];
+		endedWithPipe = false;
+		i += 1;
+	}
+	cells.push(current.trim());
+	if (startedWithPipe) cells.shift();
+	if (endedWithPipe) cells.pop();
+	return { cells, hasPipe };
+}
+
+function columnAlign(cell) {
+	const left = cell.startsWith(":");
+	const right = cell.endsWith(":");
+	if (left && right) return "center";
+	if (right) return "right";
+	return "";
+}
+
+function isTableStart(lines, index) {
+	if (index + 1 >= lines.length) return false;
+	const header = scanTableRow(lines[index]);
+	const delimiterLine = lines[index + 1];
+	const delimiter = scanTableRow(delimiterLine);
+	if ((!header.hasPipe && !delimiter.hasPipe) || !/^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/.test(delimiterLine)) return false;
+	return delimiter.cells.length > 0 && delimiter.cells.length === header.cells.length && delimiter.cells.every((cell) => /^:?-+:?$/.test(cell));
+}
+
+function isTableBodyRow(line, delimiterHasPipe) {
+	if (!line.trim() || isStructural(line)) return false;
+	return !delimiterHasPipe || scanTableRow(line).hasPipe;
+}
+
+function createTableCell(tag, text, align) {
+	const cell = document.createElement(tag);
+	if (align) cell.style.textAlign = align;
+	appendInline(cell, text);
+	return cell;
+}
+
+function renderTable(lines, index) {
+	const header = scanTableRow(lines[index]);
+	const delimiter = scanTableRow(lines[index + 1]);
+	const count = delimiter.cells.length;
+	const wrap = document.createElement("div");
+	wrap.className = "table-wrap";
+	const table = document.createElement("table");
+	const head = document.createElement("thead");
+	const headRow = document.createElement("tr");
+	for (let column = 0; column < count; column += 1) {
+		headRow.append(createTableCell("th", header.cells[column] || "", columnAlign(delimiter.cells[column])));
+	}
+	head.append(headRow);
+	const body = document.createElement("tbody");
+	index += 2;
+	while (index < lines.length && isTableBodyRow(lines[index], delimiter.hasPipe)) {
+		const rowCells = scanTableRow(lines[index]).cells;
+		const row = document.createElement("tr");
+		for (let column = 0; column < count; column += 1) {
+			row.append(createTableCell("td", rowCells[column] || "", columnAlign(delimiter.cells[column])));
+		}
+		body.append(row);
+		index += 1;
+	}
+	table.append(head, body);
+	wrap.append(table);
+	return { node: wrap, index };
+}
+
 function renderMarkdown(container, source) {
 	const lines = String(source).replaceAll("\r\n", "\n").split("\n");
 	let index = 0;
@@ -278,9 +386,15 @@ function renderMarkdown(container, source) {
 			container.append(quote);
 			continue;
 		}
+		if (isTableStart(lines, index)) {
+			const table = renderTable(lines, index);
+			container.append(table.node);
+			index = table.index;
+			continue;
+		}
 		const parts = [line];
 		index += 1;
-		while (index < lines.length && lines[index].trim() && !isStructural(lines[index])) {
+		while (index < lines.length && lines[index].trim() && !isStructural(lines[index]) && !isTableStart(lines, index)) {
 			parts.push(lines[index]);
 			index += 1;
 		}

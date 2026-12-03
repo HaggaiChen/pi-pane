@@ -72,4 +72,4 @@ Connection details stay in memory and are delivered through the `/pane` terminal
 - Requires the pi extension runtime. No compilation or `npm install` is needed.
 - Uses only Node.js built-ins on the server and native browser APIs on the client.
 - Binds only to `127.0.0.1`. Do not expose it to a network.
-- The browser renderer supports a limited Markdown subset and fenced code blocks. Tables, images, and full CommonMark are not rendered.
+- The browser renderer supports a limited Markdown subset, GFM tables, and fenced code blocks. Images and full CommonMark are not rendered.

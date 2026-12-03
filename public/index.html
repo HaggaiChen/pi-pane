@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="UTF-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<meta name="color-scheme" content="light" />
+		<title>pi pane</title>
+		<link rel="stylesheet" href="/style.css" />
+	</head>
+	<body>
+		<div class="app-shell">
+			<header class="topbar">
+				<div class="brand">
+					<div class="brand-mark" aria-hidden="true">π</div>
+					<div class="brand-copy">
+						<strong>pi pane</strong>
+						<span>同一个终端会话</span>
+					</div>
+				</div>
+				<div class="topbar-session">
+					<h1 id="session-title">未命名会话</h1>
+					<p id="topbar-cwd"></p>
+				</div>
+				<div class="topbar-status">
+					<span class="thinking-chip" id="thinking-chip" hidden>思考</span>
+					<span class="model-name" id="model-name"></span>
+					<div class="status-pill" id="connection-pill">
+						<span class="status-dot" id="connection-dot"></span>
+						<span id="connection-text">连接中</span>
+					</div>
+					<button class="ghost-button" id="refresh-button" type="button" disabled>刷新</button>
+				</div>
+			</header>
+
+			<div class="workspace">
+				<aside class="session-rail" aria-label="当前会话">
+					<section class="current-card">
+						<div class="current-card-top">
+							<span class="current-badge">当前</span>
+							<span>终端会话</span>
+						</div>
+						<strong id="rail-session-name">未命名</strong>
+						<p>网页和 TUI 读写的是这一次对话，不会另开 pi 进程。</p>
+					</section>
+					<section class="session-overview">
+						<div class="overview-head">
+							<h2>会话概览</h2>
+							<span class="session-state" id="session-state">正在加载</span>
+						</div>
+						<div class="session-field">
+							<div class="field-label-row">
+								<span>名称</span>
+								<button class="copy-button" type="button" data-copy="name" disabled>复制</button>
+							</div>
+							<div class="field-value" id="overview-name">未命名</div>
+						</div>
+						<div class="session-field">
+							<div class="field-label-row">
+								<span>ID</span>
+								<button class="copy-button" type="button" data-copy="id" disabled>复制</button>
+							</div>
+							<div class="field-value" id="overview-id">—</div>
+						</div>
+						<div class="session-field">
+							<div class="field-label-row">
+								<span>工作目录</span>
+								<button class="copy-button" type="button" data-copy="cwd" disabled>复制</button>
+							</div>
+							<div class="field-value" id="overview-cwd">—</div>
+						</div>
+					</section>
+				</aside>
+
+				<section class="stage">
+					<main class="conversation" id="conversation">
+						<div class="thread">
+							<section class="welcome" id="welcome">
+								<div class="welcome-mark" aria-hidden="true">π</div>
+								<h2>从这里继续这个会话</h2>
+								<p>消息留在中间。工具调用单独记在右侧，不混进对话。</p>
+							</section>
+							<div class="message-list" id="message-list"></div>
+						</div>
+					</main>
+					<footer class="composer-area">
+						<div class="composer-wrap">
+							<div class="terminal-banner" id="terminal-banner" hidden>
+								<span class="terminal-banner-mark" aria-hidden="true">!</span>
+								<span id="terminal-banner-text">需要在终端完成输入</span>
+							</div>
+							<div class="composer" id="composer">
+								<textarea
+									id="message-input"
+									rows="1"
+									placeholder="给 pi 发消息…"
+									aria-label="给 pi 发消息"
+									maxlength="60000"
+									spellcheck="false"
+									enterkeyhint="send"
+								></textarea>
+								<div class="composer-bottom">
+									<div class="composer-options">
+										<select id="delivery-mode" aria-label="运行中的发送方式" hidden>
+											<option value="followUp">排队跟进</option>
+											<option value="steer">Steer 当前运行</option>
+										</select>
+										<span class="keyboard-hint">Enter 发送 · Shift + Enter 换行</span>
+									</div>
+									<div class="composer-actions">
+										<button class="button button-stop" id="stop-button" type="button" hidden>
+											<span class="stop-square"></span> 停止
+										</button>
+										<button class="button button-send" id="send-button" type="button" disabled>
+											<span id="send-label">发送</span><span class="send-arrow" aria-hidden="true">↑</span>
+										</button>
+									</div>
+								</div>
+							</div>
+							<p class="security-note">仅绑定本机 · 当前链接已鉴权</p>
+						</div>
+					</footer>
+				</section>
+
+				<aside class="inspector" aria-label="用量与工具记录">
+					<section class="usage-panel" id="usage-panel">
+						<div class="usage-head">
+							<div>
+								<span>累计 tokens</span>
+								<strong id="usage-total">0</strong>
+							</div>
+							<div class="usage-cost-block">
+								<strong id="usage-cost">$0.000</strong>
+								<span id="usage-plan">按量估值</span>
+							</div>
+						</div>
+						<div class="usage-metrics">
+							<div class="usage-metric"><span>输入</span><strong id="usage-input">0</strong></div>
+							<div class="usage-metric"><span>输出</span><strong id="usage-output">0</strong></div>
+							<div class="usage-metric"><span>缓存读取</span><strong id="usage-cache-read">0</strong></div>
+							<div class="usage-metric"><span>缓存写入</span><strong id="usage-cache-write">0</strong></div>
+						</div>
+						<div class="usage-meters">
+							<div class="usage-meter">
+								<div class="usage-meter-label">
+									<span>上下文窗口</span><strong id="usage-context-percent">暂无数据</strong>
+								</div>
+								<div class="usage-track" id="usage-context-progress" role="progressbar" aria-label="上下文窗口占用" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+									<div class="usage-fill" id="usage-context-bar"></div>
+								</div>
+								<p class="usage-detail" id="usage-context-detail">等待会话统计</p>
+							</div>
+							<div class="usage-meter">
+								<div class="usage-meter-label">
+									<span>最近响应缓存命中</span><strong id="usage-cache-percent">暂无数据</strong>
+								</div>
+								<div class="usage-track" id="usage-cache-progress" role="progressbar" aria-label="最近响应缓存命中率" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+									<div class="usage-fill cache-fill" id="usage-cache-bar"></div>
+								</div>
+								<p class="usage-detail" id="usage-cache-detail">缓存读取 ÷ 当次总输入</p>
+							</div>
+						</div>
+						<p class="usage-note" id="usage-note">统计包含助手、工具内部模型调用、压缩与分支摘要。</p>
+					</section>
+
+					<section class="model-controls" id="model-controls" aria-label="模型设置">
+						<div class="panel-heading">
+							<h2>模型设置</h2>
+							<span id="model-scope" hidden>本次限定</span>
+						</div>
+						<div class="model-row">
+							<label>供应商
+								<select id="provider-select" aria-label="供应商"></select>
+							</label>
+							<label>模型
+								<select id="model-select" aria-label="模型"></select>
+							</label>
+						</div>
+						<div class="thinking-heading">思考强度</div>
+						<div class="thinking-levels" id="thinking-levels" role="group" aria-label="思考强度"></div>
+						<p class="model-empty" id="model-empty" hidden>没有可用模型。请先在终端登录供应商或配置 API key。</p>
+						<p class="model-hint" id="model-hint" hidden>运行结束后才能切换</p>
+					</section>
+
+					<section class="tool-panel">
+						<div class="panel-heading">
+							<h2>工具记录</h2>
+							<span id="tool-count">0</span>
+						</div>
+						<div class="tool-list" id="tool-list"></div>
+						<p class="tool-empty" id="tool-empty">工具调用会记在这里，不混进对话。</p>
+					</section>
+				</aside>
+			</div>
+		</div>
+
+		<div class="auth-overlay" id="auth-overlay" hidden>
+			<form class="auth-card" id="auth-form">
+				<div class="brand-mark" aria-hidden="true">π</div>
+				<h2>连接 pi pane</h2>
+				<p id="auth-description">粘贴终端里打印的访问令牌，或整段链接。</p>
+				<label for="token-input">访问令牌</label>
+				<input id="token-input" type="password" autocomplete="off" required />
+				<button class="button button-send" type="submit">连接</button>
+			</form>
+		</div>
+
+		<script src="/app.js"></script>
+	</body>
+</html>

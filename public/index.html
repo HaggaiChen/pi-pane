@@ -20,6 +20,7 @@
 				<div class="topbar-session">
 					<h1 id="session-title">未命名会话</h1>
 					<p id="topbar-cwd"></p>
+					<p class="security-note">仅绑定本机 · 当前链接已鉴权</p>
 				</div>
 				<div class="topbar-status">
 					<span class="thinking-chip" id="thinking-chip" hidden>思考</span>
@@ -98,25 +99,24 @@
 									spellcheck="false"
 									enterkeyhint="send"
 								></textarea>
-								<div class="composer-bottom">
-									<div class="composer-options">
-										<select id="delivery-mode" aria-label="运行中的发送方式" hidden>
-											<option value="followUp">排队跟进</option>
-											<option value="steer">Steer 当前运行</option>
-										</select>
-										<span class="keyboard-hint">Enter 发送 · Shift + Enter 换行</span>
-									</div>
-									<div class="composer-actions">
-										<button class="button button-stop" id="stop-button" type="button" hidden>
-											<span class="stop-square"></span> 停止
-										</button>
-										<button class="button button-send" id="send-button" type="button" disabled>
-											<span id="send-label">发送</span><span class="send-arrow" aria-hidden="true">↑</span>
-										</button>
-									</div>
+							</div>
+							<div class="composer-bottom">
+								<div class="composer-options">
+									<select id="delivery-mode" aria-label="运行中的发送方式" hidden>
+										<option value="followUp">排队跟进</option>
+										<option value="steer">Steer 当前运行</option>
+									</select>
+									<span class="keyboard-hint">Enter 发送 · Shift + Enter 换行</span>
+								</div>
+								<div class="composer-actions">
+									<button class="button button-stop" id="stop-button" type="button" hidden>
+										<span class="stop-square"></span> 停止
+									</button>
+									<button class="button button-send" id="send-button" type="button" disabled>
+										<span id="send-label">发送</span><span class="send-arrow" aria-hidden="true">↑</span>
+									</button>
 								</div>
 							</div>
-							<p class="security-note">仅绑定本机 · 当前链接已鉴权</p>
 						</div>
 					</footer>
 				</section>

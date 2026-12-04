@@ -906,7 +906,6 @@ async function sendMessage() {
 			body: JSON.stringify({ text, delivery: idle ? undefined : elements.delivery.value }),
 		});
 		elements.input.value = "";
-		autoResizeInput();
 		clearComposerError();
 		shouldAutoScroll = true;
 	} catch (error) {
@@ -918,11 +917,6 @@ async function sendMessage() {
 
 function scrollToBottom() {
 	elements.conversation.scrollTop = elements.conversation.scrollHeight;
-}
-
-function autoResizeInput() {
-	elements.input.style.height = "auto";
-	elements.input.style.height = `${Math.min(elements.input.scrollHeight, 180)}px`;
 }
 
 function resetTranscript() {
@@ -1030,7 +1024,6 @@ async function connect() {
 }
 
 elements.input.addEventListener("input", () => {
-	autoResizeInput();
 	clearComposerError();
 	updateComposer();
 });

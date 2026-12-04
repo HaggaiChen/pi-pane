@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { hyperlink } from "@earendil-works/pi-tui";
 
 const HOST = "127.0.0.1";
 const BASE_PORT = 31415;
@@ -444,16 +445,24 @@ export default function (pi: ExtensionAPI) {
 		handler: async (_args, ctx) => {
 			currentCtx = ctx;
 			if (server) {
-				await stop();
 				ctx.ui.setStatus("pi-pane", undefined);
+				await stop();
 				ctx.ui.notify("pi-pane: Web mode off", "info");
 				return;
 			}
 
 			await start(ctx);
-			ctx.ui.setStatus("pi-pane", `Web :${new URL(publicUrl).port}`);
-			ctx.ui.notify(`pi-pane: ${publicUrl}`, "info");
-			if (ctx.mode !== "tui") console.error(`[pi-pane] ${publicUrl}`);
+			const port = new URL(publicUrl).port;
+			if (ctx.mode === "tui") {
+				const label = ctx.ui.theme.fg("dim", `Web :${port}`);
+				const link = hyperlink(ctx.ui.theme.fg("dim", publicUrl), publicUrl);
+				ctx.ui.setStatus("pi-pane", `${label} ${link}`);
+			} else {
+				if (ctx.mode === "rpc") {
+					ctx.ui.setStatus("pi-pane", `Web :${port} ${publicUrl}`);
+				}
+				console.error(`[pi-pane] ${publicUrl}`);
+			}
 		},
 	});
 

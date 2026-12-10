@@ -1,15 +1,20 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { hyperlink } from "@earendil-works/pi-tui";
+import { getNativeClipboard, hyperlink } from "@earendil-works/pi-tui";
 
 const HOST = "127.0.0.1";
 const BASE_PORT = 31415;
 const MAX_PORT_ATTEMPTS = 20;
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const ONLYCHAT_STATE_ENTRY = "onlychat-state";
+const ONLYCHAT_LOCAL_TOOLS = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"] as const;
+const ONLYCHAT_SYNC_INTERVAL_MS = 500;
 const baseDir = dirname(fileURLToPath(import.meta.url));
 const publicDir = join(baseDir, "public");
 const promptState = { waiting: false, title: "" };
@@ -91,24 +96,92 @@ function getModelCatalog(ctx: ExtensionContext) {
 	return { scoped, providers };
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
 	let size = 0;
 	const chunks: Buffer[] = [];
 	for await (const chunk of req) {
 		const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
 		size += buffer.length;
-		if (size > MAX_BODY_BYTES) throw new HttpError(413, "Request body is too large");
+		if (size > maxBytes) throw new HttpError(413, "Request body is too large");
 		chunks.push(buffer);
 	}
+	return Buffer.concat(chunks);
+}
 
+async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+	const raw = await readRawBody(req, MAX_BODY_BYTES);
 	try {
-		const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+		const parsed: unknown = JSON.parse(raw.toString("utf8"));
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new HttpError(400, "Invalid JSON body");
 		return parsed as Record<string, unknown>;
 	} catch (error) {
 		if (error instanceof HttpError) throw error;
 		throw new HttpError(400, "Invalid JSON body");
 	}
+}
+
+async function readOptionalJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+	const raw = await readRawBody(req, MAX_BODY_BYTES);
+	if (!raw.toString("utf8").trim()) return {};
+	try {
+		const parsed: unknown = JSON.parse(raw.toString("utf8"));
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new HttpError(400, "Invalid JSON body");
+		return parsed as Record<string, unknown>;
+	} catch (error) {
+		if (error instanceof HttpError) throw error;
+		throw new HttpError(400, "Invalid JSON body");
+	}
+}
+
+function detectImageExtension(bytes: Uint8Array): "png" | "jpg" | "gif" | "webp" | null {
+	if (
+		bytes.length >= 8 &&
+		bytes[0] === 0x89 &&
+		bytes[1] === 0x50 &&
+		bytes[2] === 0x4e &&
+		bytes[3] === 0x47 &&
+		bytes[4] === 0x0d &&
+		bytes[5] === 0x0a &&
+		bytes[6] === 0x1a &&
+		bytes[7] === 0x0a
+	) {
+		return "png";
+	}
+	if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+		return "jpg";
+	}
+	if (
+		bytes.length >= 6 &&
+		bytes[0] === 0x47 &&
+		bytes[1] === 0x49 &&
+		bytes[2] === 0x46 &&
+		bytes[3] === 0x38 &&
+		(bytes[4] === 0x37 || bytes[4] === 0x39) &&
+		bytes[5] === 0x61
+	) {
+		return "gif";
+	}
+	if (
+		bytes.length >= 12 &&
+		bytes[0] === 0x52 &&
+		bytes[1] === 0x49 &&
+		bytes[2] === 0x46 &&
+		bytes[3] === 0x46 &&
+		bytes[8] === 0x57 &&
+		bytes[9] === 0x45 &&
+		bytes[10] === 0x42 &&
+		bytes[11] === 0x50
+	) {
+		return "webp";
+	}
+	return null;
+}
+
+async function saveClipboardImage(bytes: Uint8Array, ext: "png" | "jpg" | "gif" | "webp"): Promise<string> {
+	const fileName = `pi-clipboard-${randomUUID()}.${ext}`;
+	const filePath = join(tmpdir(), fileName);
+	await writeFile(filePath, bytes, { mode: 0o600 });
+	return filePath;
 }
 
 function hasValidToken(req: IncomingMessage, token: string) {
@@ -124,11 +197,13 @@ type UsageLike = {
 	output: number;
 	cacheRead: number;
 	cacheWrite: number;
-	cost: { total: number };
 };
 
+// Aggregates token usage across assistant responses, tool-internal model calls,
+// standalone usage entries, compactions, and branch summaries.
+// Latest-response cache hit rate is cacheRead / (input + cacheRead + cacheWrite).
 function getUsageStats(ctx: ExtensionContext) {
-	const totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+	const totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 	let latestCacheHitRate: number | undefined;
 	let latestPrompt: { input: number; cacheRead: number; cacheWrite: number; total: number } | undefined;
 	const addUsage = (usage: UsageLike) => {
@@ -136,7 +211,6 @@ function getUsageStats(ctx: ExtensionContext) {
 		totals.output += usage.output;
 		totals.cacheRead += usage.cacheRead;
 		totals.cacheWrite += usage.cacheWrite;
-		totals.cost += usage.cost.total;
 	};
 
 	for (const entry of ctx.sessionManager.getEntries()) {
@@ -161,11 +235,6 @@ function getUsageStats(ctx: ExtensionContext) {
 	}
 
 	const contextUsage = ctx.getContextUsage();
-	const provider = ctx.model ? ctx.modelRegistry.getProvider(ctx.model.provider) : undefined;
-	const subscription = ctx.model
-		? ctx.model.provider === "kimi-coding" ||
-			(ctx.modelRegistry.isUsingOAuth(ctx.model) && provider?.auth.oauth?.isSubscription === true)
-		: false;
 	return {
 		tokens: {
 			input: totals.input,
@@ -174,8 +243,6 @@ function getUsageStats(ctx: ExtensionContext) {
 			cacheWrite: totals.cacheWrite,
 			total: totals.input + totals.output + totals.cacheRead + totals.cacheWrite,
 		},
-		cost: totals.cost,
-		subscription,
 		cacheHitRate: totals.cacheRead > 0 || totals.cacheWrite > 0 ? latestCacheHitRate ?? null : null,
 		latestPrompt,
 		context: {
@@ -186,7 +253,99 @@ function getUsageStats(ctx: ExtensionContext) {
 	};
 }
 
-function getStatus(ctx: ExtensionContext) {
+type OnlyChatStatus = {
+	available: boolean;
+	enabled: boolean;
+	blockedTools: string[];
+};
+
+function getOnlyChatBlockedTools(): string[] {
+	const extra = (process.env.PI_ONLYCHAT_BLOCK ?? "")
+		.split(",")
+		.map((item) => item.trim())
+		.filter(Boolean);
+	return [...new Set([...ONLYCHAT_LOCAL_TOOLS, ...extra])];
+}
+
+function hasOnlyChatExtension(pi: ExtensionAPI): boolean {
+	return getSlashCommands(pi).some((command) => command.name === "onlychat" && command.source === "extension");
+}
+
+function readOnlyChatEnabled(ctx: ExtensionContext): boolean {
+	let enabled = false;
+	for (const entry of ctx.sessionManager.getBranch()) {
+		if (
+			entry.type === "custom" &&
+			entry.customType === ONLYCHAT_STATE_ENTRY &&
+			entry.data &&
+			typeof entry.data === "object"
+		) {
+			enabled = Boolean((entry.data as { enabled?: unknown }).enabled);
+		}
+	}
+	return enabled;
+}
+
+function getOnlyChatStatus(pi: ExtensionAPI, ctx: ExtensionContext): OnlyChatStatus {
+	const available = hasOnlyChatExtension(pi);
+	return {
+		available,
+		enabled: available ? readOnlyChatEnabled(ctx) : false,
+		blockedTools: available ? getOnlyChatBlockedTools() : [],
+	};
+}
+
+function parseOnlyChatCommand(text: string): { rawArg: string; arg: string } | null {
+	const match = text.trim().match(/^\/onlychat(?:\s+(.*))?$/i);
+	if (!match) return null;
+	const rawArg = (match[1] ?? "").trim();
+	return { rawArg, arg: rawArg.toLowerCase() };
+}
+
+function buildOnlyChatNotice(
+	arg: string,
+	rawArg: string,
+	prevEnabled: boolean,
+	status: OnlyChatStatus,
+	idle: boolean,
+): { text: string; tone: "info" | "warning" } {
+	const suffix = idle ? "" : "（当前回复结束后完全生效）";
+	if (arg === "status") {
+		const blocked = status.blockedTools.join(", ");
+		return {
+			text: `onlychat: ${status.enabled ? "启用" : "关闭"} · 禁用的本地工具: ${blocked}`,
+			tone: "info",
+		};
+	}
+	if (arg === "" || arg === "toggle" || arg === "on" || arg === "off") {
+		if (prevEnabled === status.enabled) {
+			return {
+				text: `onlychat 已经是${status.enabled ? "启用" : "关闭"}状态`,
+				tone: "info",
+			};
+		}
+		return {
+			text: status.enabled
+				? `onlychat 已启用：仅对话，不读取本地文件、无编辑权限${suffix}`
+				: `onlychat 已关闭：恢复正常 pi 模式${suffix}`,
+			tone: "info",
+		};
+	}
+	return {
+		text: `未知参数: ${rawArg}。用法: /onlychat [on|off|status]`,
+		tone: "warning",
+	};
+}
+
+function shouldForwardMessage(message: unknown): boolean {
+	if (!message || typeof message !== "object") return false;
+	const record = message as { role?: unknown; display?: unknown };
+	if (record.role === "system") return false;
+	if (record.role === "custom" && !record.display) return false;
+	return true;
+}
+
+function getStatus(pi: ExtensionAPI, ctx: ExtensionContext) {
 	return {
 		idle: ctx.isIdle(),
 		waitingForInput: promptState.waiting,
@@ -196,12 +355,36 @@ function getStatus(ctx: ExtensionContext) {
 		cwd: ctx.cwd,
 		model: ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : null,
 		thinkingLevel: ctx.thinkingLevel ?? null,
+		onlychat: getOnlyChatStatus(pi, ctx),
 		models: getModelCatalog(ctx),
 		usage: getUsageStats(ctx),
 	};
 }
 
-function getSnapshot(ctx: ExtensionContext) {
+type SlashCommandRecord = {
+	name: string;
+	description: string;
+	source: string;
+};
+
+function getSlashCommands(pi: ExtensionAPI): SlashCommandRecord[] {
+	const raw = typeof pi.getCommands === "function" ? pi.getCommands() : [];
+	if (!Array.isArray(raw)) return [];
+	const seen = new Map<string, SlashCommandRecord>();
+	for (const item of raw) {
+		if (!item || typeof item !== "object") continue;
+		const name = typeof item.name === "string" ? item.name.trim().replace(/^\/+/, "") : "";
+		if (!name || seen.has(name)) continue;
+		seen.set(name, {
+			name,
+			description: typeof item.description === "string" ? item.description.trim() : "",
+			source: typeof item.source === "string" ? item.source : "command",
+		});
+	}
+	return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function getSnapshot(pi: ExtensionAPI, ctx: ExtensionContext) {
 	const messages: Array<{ id: string; message: unknown }> = [];
 	for (const entry of ctx.sessionManager.getBranch()) {
 		if (entry.type === "message") {
@@ -221,7 +404,7 @@ function getSnapshot(ctx: ExtensionContext) {
 			});
 		}
 	}
-	return { ...getStatus(ctx), messages };
+	return { ...getStatus(pi, ctx), commands: getSlashCommands(pi), messages };
 }
 
 async function listen(server: Server) {
@@ -249,13 +432,57 @@ export default function (pi: ExtensionAPI) {
 	promptState.title = "";
 	let currentCtx: ExtensionContext | undefined;
 	let server: Server | undefined;
+	let startPromise: Promise<boolean> | undefined;
+	let lifecycleEpoch = 0;
+	let manuallyDisabled = false;
 	let token = "";
 	let publicUrl = "";
 	let heartbeat: NodeJS.Timeout | undefined;
+	let onlyChatWatcher: NodeJS.Timeout | undefined;
+	let lastSyncedLeafId: string | null | undefined;
+	let lastSyncedOnlyChatKey = "";
 	const clients = new Set<ServerResponse>();
 
 	const broadcast = (event: string, data: unknown) => {
 		for (const client of clients) writeSse(client, event, data);
+	};
+
+	const syncOnlyChatTracking = (ctx: ExtensionContext, onlychat: OnlyChatStatus) => {
+		lastSyncedLeafId = ctx.sessionManager.getLeafId();
+		lastSyncedOnlyChatKey = `${onlychat.available}:${onlychat.enabled}`;
+	};
+
+	const broadcastStatus = (ctx: ExtensionContext, overrides?: Record<string, unknown>) => {
+		const status = getStatus(pi, ctx);
+		syncOnlyChatTracking(ctx, status.onlychat);
+		broadcast("status", overrides ? { ...status, ...overrides } : status);
+		return status;
+	};
+
+	const stopOnlyChatWatcher = () => {
+		if (onlyChatWatcher) clearInterval(onlyChatWatcher);
+		onlyChatWatcher = undefined;
+	};
+
+	const ensureOnlyChatWatcher = () => {
+		if (onlyChatWatcher || clients.size === 0) return;
+		onlyChatWatcher = setInterval(() => {
+			const ctx = currentCtx;
+			if (!ctx || clients.size === 0) {
+				stopOnlyChatWatcher();
+				return;
+			}
+			const leafId = ctx.sessionManager.getLeafId();
+			if (leafId === lastSyncedLeafId) return;
+			lastSyncedLeafId = leafId;
+			const nextOnlyChat = getOnlyChatStatus(pi, ctx);
+			const nextKey = `${nextOnlyChat.available}:${nextOnlyChat.enabled}`;
+			if (nextKey !== lastSyncedOnlyChatKey) {
+				lastSyncedOnlyChatKey = nextKey;
+				broadcastStatus(ctx);
+			}
+		}, ONLYCHAT_SYNC_INTERVAL_MS);
+		onlyChatWatcher.unref();
 	};
 
 	const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
@@ -298,13 +525,24 @@ export default function (pi: ExtensionAPI) {
 			});
 			res.flushHeaders();
 			clients.add(res);
-			req.on("close", () => clients.delete(res));
-			writeSse(res, "ready", getSnapshot(ctx));
+			ensureOnlyChatWatcher();
+			req.on("close", () => {
+				clients.delete(res);
+				if (clients.size === 0) stopOnlyChatWatcher();
+			});
+			const snapshot = getSnapshot(pi, ctx);
+			syncOnlyChatTracking(ctx, snapshot.onlychat);
+			writeSse(res, "ready", snapshot);
 			return;
 		}
 
 		if (pathname === "/api/state" && req.method === "GET") {
-			json(res, 200, getSnapshot(ctx));
+			json(res, 200, getSnapshot(pi, ctx));
+			return;
+		}
+
+		if (pathname === "/api/commands" && req.method === "GET") {
+			json(res, 200, { commands: getSlashCommands(pi) });
 			return;
 		}
 
@@ -317,15 +555,111 @@ export default function (pi: ExtensionAPI) {
 				throw new HttpError(400, "Invalid delivery mode");
 			}
 
+			const onlyChatCommand = hasOnlyChatExtension(pi) ? parseOnlyChatCommand(body.text) : null;
+			if (onlyChatCommand) {
+				const prevEnabled = readOnlyChatEnabled(ctx);
+				const wasIdle = ctx.isIdle();
+				pi.sendUserMessage(body.text.trim(), { expandPromptTemplates: true });
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				const status = getStatus(pi, ctx);
+				syncOnlyChatTracking(ctx, status.onlychat);
+				if (status.onlychat.enabled !== prevEnabled) {
+					broadcast("status", status);
+				}
+				const notice = buildOnlyChatNotice(
+					onlyChatCommand.arg,
+					onlyChatCommand.rawArg,
+					prevEnabled,
+					status.onlychat,
+					wasIdle,
+				);
+				json(res, 200, { ok: true, delivery: "command", status, notice });
+				return;
+			}
+
 			let delivery = "immediate";
 			if (ctx.isIdle()) {
-				pi.sendUserMessage(body.text);
+				pi.sendUserMessage(body.text, { expandPromptTemplates: true });
 			} else {
 				const queuedDelivery: "steer" | "followUp" = body.delivery === "steer" ? "steer" : "followUp";
 				delivery = queuedDelivery;
-				pi.sendUserMessage(body.text, { deliverAs: queuedDelivery });
+				pi.sendUserMessage(body.text, { deliverAs: queuedDelivery, expandPromptTemplates: true });
 			}
 			json(res, 202, { ok: true, delivery });
+			return;
+		}
+
+		if (pathname === "/api/onlychat" && req.method === "POST") {
+			if (!hasOnlyChatExtension(pi)) {
+				throw new HttpError(404, "onlychat 扩展未加载");
+			}
+			const body = await readJson(req);
+			const prevEnabled = readOnlyChatEnabled(ctx);
+			let targetArg: "on" | "off" | "toggle" = "toggle";
+			if (typeof body.enabled === "boolean") {
+				targetArg = body.enabled ? "on" : "off";
+			} else if (body.action === "on" || body.action === "off" || body.action === "toggle") {
+				targetArg = body.action;
+			} else if (body.enabled !== undefined || body.action !== undefined) {
+				throw new HttpError(400, "无效的 onlychat 参数");
+			}
+
+			const wasIdle = ctx.isIdle();
+			pi.sendUserMessage(`/onlychat ${targetArg}`, { expandPromptTemplates: true });
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			const status = getStatus(pi, ctx);
+			syncOnlyChatTracking(ctx, status.onlychat);
+			if (status.onlychat.enabled !== prevEnabled) {
+				broadcast("status", status);
+			}
+			const notice = buildOnlyChatNotice(targetArg, targetArg, prevEnabled, status.onlychat, wasIdle);
+			json(res, 200, { ...status, notice });
+			return;
+		}
+
+		if (pathname === "/api/clipboard-image" && req.method === "POST") {
+			const bytes = await readRawBody(req, MAX_IMAGE_BYTES);
+			if (bytes.length === 0) throw new HttpError(400, "图片内容为空");
+			const ext = detectImageExtension(bytes);
+			if (!ext) throw new HttpError(400, "仅支持 PNG、JPEG、GIF 或 WebP 图片");
+			const filePath = await saveClipboardImage(bytes, ext);
+			json(res, 200, { ok: true, path: filePath, ext, size: bytes.length });
+			return;
+		}
+
+		if (pathname === "/api/clipboard-paste" && req.method === "POST") {
+			const body = await readOptionalJson(req);
+			const preferFilePathsOnly = Boolean(body.preferFilePathsOnly);
+			const clipboard = getNativeClipboard();
+			if (!clipboard) {
+				json(res, 200, { ok: true, kind: "unavailable", text: "" });
+				return;
+			}
+			const filePaths = await clipboard.getFilePaths?.().catch(() => null);
+			if (Array.isArray(filePaths) && filePaths.length > 0) {
+				if (filePaths.some((filePath) => /\p{Cc}/u.test(filePath))) {
+					throw new HttpError(400, "剪贴板文件路径包含控制字符");
+				}
+				json(res, 200, { ok: true, kind: "paths", text: filePaths.join("\n"), paths: filePaths });
+				return;
+			}
+			if (preferFilePathsOnly) {
+				json(res, 200, { ok: true, kind: "none", text: "" });
+				return;
+			}
+			const imageBytes = await clipboard.getImage().catch(() => null);
+			if (imageBytes && imageBytes.length > 0) {
+				const ext = detectImageExtension(imageBytes) ?? "png";
+				const filePath = await saveClipboardImage(imageBytes, ext);
+				json(res, 200, { ok: true, kind: "image", text: filePath, path: filePath });
+				return;
+			}
+			const text = await clipboard.getText().catch(() => null);
+			if (typeof text === "string" && text.length > 0) {
+				json(res, 200, { ok: true, kind: "text", text });
+				return;
+			}
+			json(res, 200, { ok: true, kind: "empty", text: "" });
 			return;
 		}
 
@@ -351,15 +685,14 @@ export default function (pi: ExtensionAPI) {
 			);
 			if (!allowed) throw new HttpError(400, "模型不在当前可选范围内");
 			if (ctx.model?.provider === body.provider && ctx.model.id === body.id) {
-				json(res, 200, getStatus(ctx));
+				json(res, 200, getStatus(pi, ctx));
 				return;
 			}
 			const model = ctx.modelRegistry.find(body.provider, body.id);
 			if (!model) throw new HttpError(400, "找不到该模型");
 			const switched = await pi.setModel(model);
 			if (!switched) throw new HttpError(400, "该供应商未配置认证");
-			const status = getStatus(ctx);
-			broadcast("status", status);
+			const status = broadcastStatus(ctx);
 			json(res, 200, status);
 			return;
 		}
@@ -375,8 +708,7 @@ export default function (pi: ExtensionAPI) {
 				throw new HttpError(400, "当前模型不支持该思考强度");
 			}
 			pi.setThinkingLevel(body.level as Parameters<ExtensionAPI["setThinkingLevel"]>[0]);
-			const status = getStatus(ctx);
-			broadcast("status", status);
+			const status = broadcastStatus(ctx);
 			json(res, 200, status);
 			return;
 		}
@@ -384,52 +716,120 @@ export default function (pi: ExtensionAPI) {
 		json(res, 404, { error: "Not found" });
 	};
 
-	const start = async (ctx: ExtensionContext) => {
-		if (server) return;
-		token = randomBytes(32).toString("hex");
-		const nextServer = createServer((req, res) => {
-			void handleRequest(req, res).catch((error) => {
-				if (res.headersSent) {
-					res.end();
-					return;
-				}
-				const status = error instanceof HttpError ? error.status : 500;
-				json(res, status, { error: error instanceof Error ? error.message : "Internal server error" });
-			});
-		});
-		server = nextServer;
+	const start = async (): Promise<boolean> => {
+		if (server && publicUrl) return false;
+		if (startPromise) {
+			await startPromise;
+			return false;
+		}
 
+		const epoch = ++lifecycleEpoch;
+		const run = (async () => {
+			const nextToken = randomBytes(32).toString("hex");
+			const nextServer = createServer((req, res) => {
+				void handleRequest(req, res).catch((error) => {
+					if (res.headersSent) {
+						res.end();
+						return;
+					}
+					const status = error instanceof HttpError ? error.status : 500;
+					json(res, status, { error: error instanceof Error ? error.message : "Internal server error" });
+				});
+			});
+
+			try {
+				const port = await listen(nextServer);
+				if (epoch !== lifecycleEpoch) {
+					await new Promise<void>((resolve) => nextServer.close(() => resolve()));
+					return false;
+				}
+				token = nextToken;
+				server = nextServer;
+				publicUrl = `http://${HOST}:${port}/#token=${token}`;
+				heartbeat = setInterval(() => {
+					for (const client of clients) client.write(": keep-alive\n\n");
+				}, 15_000);
+				heartbeat.unref();
+				return true;
+			} catch (error) {
+				nextServer.close();
+				throw error;
+			}
+		})();
+
+		startPromise = run;
 		try {
-			const port = await listen(nextServer);
-			publicUrl = `http://${HOST}:${port}/#token=${token}`;
-			heartbeat = setInterval(() => {
-				for (const client of clients) client.write(": keep-alive\n\n");
-			}, 15_000);
-			heartbeat.unref();
-		} catch (error) {
-			server = undefined;
-			nextServer.close();
-			throw error;
+			return await run;
+		} finally {
+			if (startPromise === run) startPromise = undefined;
 		}
 	};
 
 	const stop = async () => {
+		lifecycleEpoch += 1;
+		const pendingStart = startPromise;
+		if (pendingStart) {
+			await pendingStart.catch(() => {});
+		}
 		if (heartbeat) clearInterval(heartbeat);
 		heartbeat = undefined;
+		stopOnlyChatWatcher();
 		for (const client of clients) client.end();
 		clients.clear();
+		lastSyncedLeafId = undefined;
+		lastSyncedOnlyChatKey = "";
 		const previousServer = server;
 		server = undefined;
 		if (previousServer) {
 			await new Promise<void>((resolve) => previousServer.close(() => resolve()));
 		}
+		token = "";
 		publicUrl = "";
 	};
 
-	pi.on("session_start", (_event, ctx) => {
+	const publishStatus = (ctx: ExtensionContext, announce: boolean) => {
+		if (!publicUrl) return;
+		const port = new URL(publicUrl).port;
+		if (ctx.mode === "tui") {
+			const label = ctx.ui.theme.fg("dim", `Web :${port}`);
+			const link = hyperlink(ctx.ui.theme.fg("dim", publicUrl), publicUrl);
+			ctx.ui.setStatus("pi-pane", `${label} ${link}`);
+		} else {
+			if (ctx.mode === "rpc") {
+				ctx.ui.setStatus("pi-pane", `Web :${port} ${publicUrl}`);
+			}
+			if (announce) console.error(`[pi-pane] ${publicUrl}`);
+		}
+	};
+
+	const activate = async (ctx: ExtensionContext) => {
+		const started = await start();
+		if (!server || !publicUrl) return false;
+		publishStatus(ctx, started);
+		return started;
+	};
+
+	pi.on("session_start", async (_event, ctx) => {
 		currentCtx = ctx;
 		promptState.waiting = false;
 		promptState.title = "";
+		if (manuallyDisabled) return;
+
+		try {
+			const started = await activate(ctx);
+			if (!started && server && currentCtx === ctx) {
+				const snapshot = getSnapshot(pi, ctx);
+				syncOnlyChatTracking(ctx, snapshot.onlychat);
+				broadcast("ready", snapshot);
+			}
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			if (ctx.mode === "tui" || ctx.mode === "rpc") {
+				ctx.ui.notify(`pi-pane: Failed to auto-start web mode (${message})`, "error");
+			} else {
+				console.error(`[pi-pane] Failed to auto-start web mode: ${message}`);
+			}
+		}
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
@@ -444,32 +844,27 @@ export default function (pi: ExtensionAPI) {
 		description: "Toggle pi-pane web mode",
 		handler: async (_args, ctx) => {
 			currentCtx = ctx;
-			if (server) {
+			if (server || startPromise) {
+				manuallyDisabled = true;
 				ctx.ui.setStatus("pi-pane", undefined);
 				await stop();
 				ctx.ui.notify("pi-pane: Web mode off", "info");
 				return;
 			}
 
-			await start(ctx);
-			const port = new URL(publicUrl).port;
-			if (ctx.mode === "tui") {
-				const label = ctx.ui.theme.fg("dim", `Web :${port}`);
-				const link = hyperlink(ctx.ui.theme.fg("dim", publicUrl), publicUrl);
-				ctx.ui.setStatus("pi-pane", `${label} ${link}`);
-			} else {
-				if (ctx.mode === "rpc") {
-					ctx.ui.setStatus("pi-pane", `Web :${port} ${publicUrl}`);
-				}
-				console.error(`[pi-pane] ${publicUrl}`);
-			}
+			manuallyDisabled = false;
+			await activate(ctx);
 		},
 	});
 
-	pi.on("message_start", (event) => broadcast("message_start", { message: event.message }));
-	pi.on("message_update", (event) => broadcast("message_update", { message: event.message }));
+	pi.on("message_start", (event) => {
+		if (shouldForwardMessage(event.message)) broadcast("message_start", { message: event.message });
+	});
+	pi.on("message_update", (event) => {
+		if (shouldForwardMessage(event.message)) broadcast("message_update", { message: event.message });
+	});
 	pi.on("message_end", (event, ctx) => {
-		broadcast("message_end", { message: event.message });
+		if (shouldForwardMessage(event.message)) broadcast("message_end", { message: event.message });
 		broadcast("usage", getUsageStats(ctx));
 	});
 
@@ -498,23 +893,24 @@ export default function (pi: ExtensionAPI) {
 		}),
 	);
 
-	pi.on("agent_start", (_event, ctx) => broadcast("status", { ...getStatus(ctx), idle: false }));
-	pi.on("agent_settled", (event, ctx) =>
-		broadcast("status", { ...getStatus(ctx), idle: true, aborted: event.aborted }),
-	);
+	pi.on("agent_start", (_event, ctx) => broadcastStatus(ctx, { idle: false }));
+	pi.on("agent_settled", (event, ctx) => broadcastStatus(ctx, { idle: true, aborted: event.aborted }));
 	pi.on("ui_prompt_start", (event, ctx) => {
 		promptState.waiting = true;
 		promptState.title = event.title || "";
-		broadcast("status", getStatus(ctx));
+		broadcastStatus(ctx);
 	});
 	pi.on("ui_prompt_end", (_event, ctx) => {
 		promptState.waiting = false;
 		promptState.title = "";
-		broadcast("status", getStatus(ctx));
+		broadcastStatus(ctx);
 	});
-	pi.on("model_select", (_event, ctx) => broadcast("status", getStatus(ctx)));
-	pi.on("thinking_level_select", (_event, ctx) => broadcast("status", getStatus(ctx)));
-	pi.on("session_info_changed", (_event, ctx) => broadcast("status", getStatus(ctx)));
+	pi.on("model_select", (_event, ctx) => broadcastStatus(ctx));
+	pi.on("thinking_level_select", (_event, ctx) => broadcastStatus(ctx));
+	pi.on("session_info_changed", (_event, ctx) => broadcastStatus(ctx));
 	pi.on("session_compact", (_event, ctx) => broadcast("usage", getUsageStats(ctx)));
-	pi.on("session_tree", (_event, ctx) => broadcast("usage", getUsageStats(ctx)));
+	pi.on("session_tree", (_event, ctx) => {
+		broadcast("usage", getUsageStats(ctx));
+		broadcastStatus(ctx);
+	});
 }

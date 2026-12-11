@@ -10,17 +10,34 @@
 	<body>
 		<div class="app-shell">
 			<header class="topbar">
-				<div class="brand">
+				<div class="brand" title="网页和 TUI 读写的是这一次对话，不会另开 pi 进程。">
 					<div class="brand-mark" aria-hidden="true">π</div>
 					<div class="brand-copy">
-						<strong>pi pane</strong>
+						<h1 class="brand-title">pi pane</h1>
 						<span>同一个终端会话</span>
 					</div>
 				</div>
-				<div class="topbar-session">
-					<h1 id="session-title">未命名会话</h1>
-					<p id="topbar-cwd"></p>
-				</div>
+				<section class="topbar-session session-overview" aria-label="会话概览">
+					<div class="session-overview-item session-overview-state">
+						<span class="session-overview-label">状态</span>
+						<span class="session-state" id="session-state">正在加载</span>
+					</div>
+					<div class="session-overview-item session-overview-name">
+						<span class="session-overview-label">名称</span>
+						<span class="field-value" id="overview-name">未命名</span>
+						<button class="copy-button" type="button" data-copy="name" disabled>复制</button>
+					</div>
+					<div class="session-overview-item session-overview-id">
+						<span class="session-overview-label">ID</span>
+						<span class="field-value" id="overview-id">—</span>
+						<button class="copy-button" type="button" data-copy="id" disabled>复制</button>
+					</div>
+					<div class="session-overview-item session-overview-cwd">
+						<span class="session-overview-label">工作目录</span>
+						<span class="field-value" id="overview-cwd">—</span>
+						<button class="copy-button" type="button" data-copy="cwd" disabled>复制</button>
+					</div>
+				</section>
 				<div class="topbar-status">
 					<button class="onlychat-chip" id="onlychat-chip" type="button" hidden title="纯对话模式已开启，点击关闭">纯对话</button>
 					<span class="thinking-chip" id="thinking-chip" hidden>思考</span>
@@ -35,13 +52,16 @@
 
 			<div class="workspace">
 				<aside class="session-rail" aria-label="当前会话">
-					<section class="current-card">
-						<div class="current-card-top">
-							<span class="current-badge">当前</span>
-							<span>终端会话</span>
+					<section class="project-tree-card" id="project-tree-card" aria-label="项目文件结构">
+						<div class="overview-head">
+							<div class="project-tree-head-title">
+								<h2>项目文件</h2>
+								<span class="project-tree-root" id="project-tree-root"></span>
+							</div>
+							<button class="project-tree-refresh" id="project-tree-refresh" type="button" title="刷新目录结构" disabled>刷新</button>
 						</div>
-						<strong id="rail-session-name">未命名</strong>
-						<p>网页和 TUI 读写的是这一次对话，不会另开 pi 进程。</p>
+						<div class="project-tree" id="project-tree" role="tree" aria-label="项目文件结构"></div>
+						<p class="project-tree-empty" id="project-tree-empty">连接后加载项目目录…</p>
 					</section>
 					<section class="subagent-hints" aria-label="subagent提示">
 						<div class="overview-head">
@@ -73,31 +93,13 @@
 						<div class="rail-notice-list" id="rail-notice-list" role="status" aria-live="polite"></div>
 						<p class="rail-notice-empty" id="rail-notice-empty">暂无系统提示</p>
 					</section>
-					<p class="security-note">仅绑定本机 · 当前链接已鉴权</p>
+					<div class="rail-footer">
+						<p class="session-share-note">网页和 TUI 读写的是这一次对话，不会另开 pi 进程。</p>
+						<p class="security-note">仅绑定本机 · 当前链接已鉴权</p>
+					</div>
 				</aside>
 
 				<section class="stage">
-					<section class="session-overview" aria-label="会话概览">
-						<div class="session-overview-item session-overview-state">
-							<span class="session-overview-label">状态</span>
-							<span class="session-state" id="session-state">正在加载</span>
-						</div>
-						<div class="session-overview-item">
-							<span class="session-overview-label">名称</span>
-							<span class="field-value" id="overview-name">未命名</span>
-							<button class="copy-button" type="button" data-copy="name" disabled>复制</button>
-						</div>
-						<div class="session-overview-item">
-							<span class="session-overview-label">ID</span>
-							<span class="field-value" id="overview-id">—</span>
-							<button class="copy-button" type="button" data-copy="id" disabled>复制</button>
-						</div>
-						<div class="session-overview-item session-overview-cwd">
-							<span class="session-overview-label">工作目录</span>
-							<span class="field-value" id="overview-cwd">—</span>
-							<button class="copy-button" type="button" data-copy="cwd" disabled>复制</button>
-						</div>
-					</section>
 					<main class="conversation" id="conversation">
 						<div class="thread">
 							<section class="welcome" id="welcome">
@@ -115,9 +117,9 @@
 								<span id="terminal-banner-text">需要在终端完成输入</span>
 							</div>
 							<div class="composer-row">
-								<div class="slash-menu" id="slash-menu" role="listbox" aria-label="斜杠命令联想" hidden>
+								<div class="slash-menu" id="slash-menu" role="listbox" aria-label="命令与文件联想" hidden>
 									<div class="slash-menu-head">
-										<span>斜杠命令</span>
+										<span id="slash-menu-title">斜杠命令</span>
 										<span>↑↓ 选择 · Tab / Enter 补全 · Esc 关闭</span>
 									</div>
 									<div class="slash-menu-list" id="slash-menu-list"></div>
@@ -165,7 +167,7 @@
 										<span class="onlychat-toggle-dot" aria-hidden="true"></span>
 										<span>纯对话</span>
 									</button>
-									<span class="keyboard-hint">Enter 发送 · Shift + Enter 换行 · / 命令联想 · 支持粘贴图片</span>
+									<span class="keyboard-hint">Enter 发送 · Shift + Enter 换行 · / 命令联想 · @ 文件联想 · 支持粘贴图片</span>
 								</div>
 								<div class="composer-actions">
 									<button class="button button-stop" id="stop-button" type="button" hidden>

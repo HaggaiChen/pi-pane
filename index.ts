@@ -1,11 +1,13 @@
+import { spawn, spawnSync } from "node:child_process";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { platform, tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { getNativeClipboard, hyperlink } from "@earendil-works/pi-tui";
+import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { CombinedAutocompleteProvider, getNativeClipboard, hyperlink } from "@earendil-works/pi-tui";
 
 const HOST = "127.0.0.1";
 const BASE_PORT = 31415;
@@ -15,6 +17,9 @@ const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const ONLYCHAT_STATE_ENTRY = "onlychat-state";
 const ONLYCHAT_LOCAL_TOOLS = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"] as const;
 const ONLYCHAT_SYNC_INTERVAL_MS = 500;
+const AUTOCOMPLETE_TIMEOUT_MS = 5_000;
+const PROJECT_FILES_TIMEOUT_MS = 5_000;
+const MAX_DIR_ENTRIES = 500;
 const baseDir = dirname(fileURLToPath(import.meta.url));
 const publicDir = join(baseDir, "public");
 const promptState = { waiting: false, title: "" };
@@ -367,6 +372,356 @@ type SlashCommandRecord = {
 	source: string;
 };
 
+type FileAutocompleteItem = {
+	value: string;
+	label: string;
+	description: string;
+	isDirectory: boolean;
+};
+
+type ProjectTreeEntry = {
+	name: string;
+	path: string;
+	isDirectory: boolean;
+	ignored: boolean;
+};
+
+type ProjectDirectoryListing = {
+	rootName: string;
+	path: string;
+	entries: ProjectTreeEntry[];
+	truncated: boolean;
+};
+
+let resolvedFdPath: string | null = null;
+let checkedSystemFd = false;
+
+function resolveFdPath(): string | null {
+	if (resolvedFdPath) {
+		const isPath = resolvedFdPath.includes("/") || resolvedFdPath.includes("\\");
+		if (!isPath || existsSync(resolvedFdPath)) return resolvedFdPath;
+		resolvedFdPath = null;
+	}
+	const localFd = join(getAgentDir(), "bin", platform() === "win32" ? "fd.exe" : "fd");
+	if (existsSync(localFd)) {
+		resolvedFdPath = localFd;
+		return localFd;
+	}
+	if (!checkedSystemFd) {
+		checkedSystemFd = true;
+		for (const candidate of ["fd", "fdfind"]) {
+			try {
+				const result = spawnSync(candidate, ["--version"], { stdio: "pipe" });
+				if (!result.error) {
+					resolvedFdPath = candidate;
+					return candidate;
+				}
+			} catch {
+				// Ignore missing executable and try next candidate.
+			}
+		}
+	}
+	return null;
+}
+
+function extractAtPrefixFallback(textBeforeCursor: string): string | null {
+	let inQuotes = false;
+	let quoteStart = -1;
+	for (let i = 0; i < textBeforeCursor.length; i += 1) {
+		if (textBeforeCursor[i] === '"') {
+			inQuotes = !inQuotes;
+			if (inQuotes) quoteStart = i;
+		}
+	}
+	if (inQuotes && quoteStart > 0 && textBeforeCursor[quoteStart - 1] === "@") {
+		const beforeAt = textBeforeCursor.slice(0, quoteStart - 1);
+		if (!beforeAt || /[\s"'=([<{`]$/.test(beforeAt)) {
+			return textBeforeCursor.slice(quoteStart - 1);
+		}
+	}
+	const match = textBeforeCursor.match(/(?:^|[\s"'=([<{`，．：；！？（）［］｛｝“”‘’…—])(@[^\s"'=]*)$/);
+	return match ? match[1] : null;
+}
+
+async function getAtFileSuggestions(
+	cwd: string,
+	line: string,
+	cursorCol: number,
+	signal: AbortSignal,
+): Promise<{ prefix: string; items: FileAutocompleteItem[] }> {
+	const textBeforeCursor = line.slice(0, cursorCol);
+	if (!textBeforeCursor.includes("@")) {
+		return { prefix: "", items: [] };
+	}
+
+	const fdPath = resolveFdPath();
+	const provider = new CombinedAutocompleteProvider([], cwd, fdPath);
+
+	if (fdPath) {
+		const suggestions = await provider.getSuggestions([line], 0, cursorCol, { signal });
+		if (!suggestions || !suggestions.prefix.startsWith("@")) {
+			return { prefix: "", items: [] };
+		}
+		return {
+			prefix: suggestions.prefix,
+			items: suggestions.items.map((item) => ({
+				value: item.value,
+				label: item.label,
+				description: item.description ?? "",
+				isDirectory: item.label.endsWith("/"),
+			})),
+		};
+	}
+
+	// Fallback when fd is unavailable: list the matching directory level via CombinedAutocompleteProvider.
+	const atPrefix = extractAtPrefixFallback(textBeforeCursor);
+	if (!atPrefix) return { prefix: "", items: [] };
+	const isQuoted = atPrefix.startsWith('@"');
+	const rawPath = isQuoted ? atPrefix.slice(2) : atPrefix.slice(1);
+	const fallbackInput = isQuoted ? `"${rawPath}` : rawPath;
+	const suggestions = await provider.getSuggestions([fallbackInput], 0, fallbackInput.length, { signal, force: true });
+	if (!suggestions) return { prefix: atPrefix, items: [] };
+	return {
+		prefix: atPrefix,
+		items: suggestions.items.slice(0, 20).map((item) => {
+			const isDirectory = item.label.endsWith("/");
+			const stripped = item.value.startsWith('"') && item.value.endsWith('"') ? item.value.slice(1, -1) : item.value;
+			const displayPath = isDirectory ? stripped.slice(0, -1) : stripped;
+			const value = item.value.startsWith('"') ? `@${item.value}` : `@${item.value}`;
+			return {
+				value,
+				label: item.label,
+				description: displayPath,
+				isDirectory,
+			};
+		}),
+	};
+}
+
+function normalizeRelativeDirPath(raw: string): string {
+	const cleaned = raw.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+	if (!cleaned || cleaned === ".") return "";
+	if (/\0/.test(cleaned) || isAbsolute(raw)) {
+		throw new HttpError(400, "Invalid directory path");
+	}
+	const segments = cleaned.split("/").filter(Boolean);
+	if (segments.some((segment) => segment === "." || segment === "..")) {
+		throw new HttpError(400, "Invalid directory path");
+	}
+	return segments.join("/");
+}
+
+async function resolveSafeDirectory(cwd: string, rawPath: string): Promise<{ relPath: string; targetDir: string }> {
+	const relPath = normalizeRelativeDirPath(rawPath);
+	const rootDir = resolve(cwd);
+	const candidate = relPath ? resolve(rootDir, relPath) : rootDir;
+	const candidateRel = relative(rootDir, candidate);
+	if (candidateRel.startsWith("..") || isAbsolute(candidateRel)) {
+		throw new HttpError(403, "Path is outside workspace");
+	}
+	let realRoot: string;
+	let realTarget: string;
+	try {
+		[realRoot, realTarget] = await Promise.all([realpath(rootDir), realpath(candidate)]);
+	} catch {
+		throw new HttpError(404, "Directory not found");
+	}
+	const realRel = relative(realRoot, realTarget);
+	if (realRel.startsWith("..") || isAbsolute(realRel)) {
+		throw new HttpError(403, "Path is outside workspace");
+	}
+	let info;
+	try {
+		info = await stat(realTarget);
+	} catch {
+		throw new HttpError(404, "Directory not found");
+	}
+	if (!info.isDirectory()) {
+		throw new HttpError(400, "Path is not a directory");
+	}
+	return { relPath, targetDir: realTarget };
+}
+
+function sortProjectEntries(entries: ProjectTreeEntry[]): ProjectTreeEntry[] {
+	return entries.sort((a, b) => {
+		if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+		return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
+	});
+}
+
+async function detectIgnoredPathsWithGit(
+	cwd: string,
+	entries: Array<{ path: string; isDirectory: boolean }>,
+	signal: AbortSignal,
+): Promise<Set<string> | null> {
+	if (entries.length === 0 || signal.aborted) return new Set();
+	return await new Promise((resolvePromise) => {
+		const child = spawn("git", ["check-ignore", "--stdin", "-z"], {
+			cwd,
+			stdio: ["pipe", "pipe", "ignore"],
+		});
+		let stdout = "";
+		let settled = false;
+		const finish = (value: Set<string> | null) => {
+			if (settled) return;
+			settled = true;
+			signal.removeEventListener("abort", onAbort);
+			resolvePromise(value);
+		};
+		const onAbort = () => {
+			if (child.exitCode === null) child.kill("SIGKILL");
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		child.stdout.setEncoding("utf8");
+		child.stdout.on("data", (chunk: string) => {
+			stdout += chunk;
+		});
+		child.stdin.on("error", () => {
+			// Ignore EPIPE when git exits early (e.g. outside a git repository).
+		});
+		child.on("error", () => finish(null));
+		child.on("close", (code) => {
+			if (signal.aborted) {
+				finish(new Set());
+				return;
+			}
+			if (code === 1) {
+				finish(new Set());
+				return;
+			}
+			if (code !== 0) {
+				finish(null);
+				return;
+			}
+			const ignored = new Set<string>();
+			for (const raw of stdout.split("\0")) {
+				if (!raw) continue;
+				const normalized = raw.replace(/\\/g, "/").replace(/\/+$/, "");
+				if (normalized) ignored.add(normalized);
+			}
+			finish(ignored);
+		});
+		const payload = entries.map((entry) => (entry.isDirectory ? `${entry.path}/` : entry.path)).join("\0") + "\0";
+		child.stdin.end(payload);
+	});
+}
+
+async function detectIgnoredNamesWithFd(
+	targetDir: string,
+	fdPath: string,
+	names: string[],
+	signal: AbortSignal,
+): Promise<Set<string> | null> {
+	if (names.length === 0 || signal.aborted) return new Set();
+	const args = [
+		"--base-directory",
+		targetDir,
+		"--max-depth",
+		"1",
+		"--no-require-git",
+		"--hidden",
+		"--exclude",
+		".git",
+	];
+	return await new Promise((resolvePromise) => {
+		const child = spawn(fdPath, args, { stdio: ["ignore", "pipe", "ignore"] });
+		let stdout = "";
+		let settled = false;
+		const finish = (value: Set<string> | null) => {
+			if (settled) return;
+			settled = true;
+			signal.removeEventListener("abort", onAbort);
+			resolvePromise(value);
+		};
+		const onAbort = () => {
+			if (child.exitCode === null) child.kill("SIGKILL");
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		child.stdout.setEncoding("utf8");
+		child.stdout.on("data", (chunk: string) => {
+			stdout += chunk;
+		});
+		child.on("error", () => finish(null));
+		child.on("close", (code) => {
+			if (signal.aborted || code !== 0) {
+				finish(null);
+				return;
+			}
+			const visible = new Set<string>();
+			for (const line of stdout.split(/\r?\n/)) {
+				const trimmed = line.trim();
+				if (!trimmed) continue;
+				const name = trimmed.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+				if (name && !name.includes("/")) visible.add(name);
+			}
+			const ignored = new Set<string>();
+			for (const name of names) {
+				if (!visible.has(name)) ignored.add(name);
+			}
+			finish(ignored);
+		});
+	});
+}
+
+async function listProjectDirectory(cwd: string, rawPath: string, signal: AbortSignal): Promise<ProjectDirectoryListing> {
+	const { relPath, targetDir } = await resolveSafeDirectory(cwd, rawPath);
+	const rootDir = resolve(cwd);
+	const rootName = basename(rootDir) || cwd;
+
+	const dirEntries = await readdir(targetDir, { withFileTypes: true });
+	const rawEntries: ProjectTreeEntry[] = [];
+	for (const entry of dirEntries) {
+		if (entry.name === ".git") continue;
+		let isDirectory = entry.isDirectory();
+		if (!isDirectory && entry.isSymbolicLink()) {
+			try {
+				isDirectory = (await stat(join(targetDir, entry.name))).isDirectory();
+			} catch {
+				// Treat broken symlinks as files.
+			}
+		}
+		rawEntries.push({
+			name: entry.name,
+			path: relPath ? `${relPath}/${entry.name}` : entry.name,
+			isDirectory,
+			ignored: false,
+		});
+	}
+
+	sortProjectEntries(rawEntries);
+	const truncated = rawEntries.length > MAX_DIR_ENTRIES;
+	const entries = truncated ? rawEntries.slice(0, MAX_DIR_ENTRIES) : rawEntries;
+
+	const gitIgnored = await detectIgnoredPathsWithGit(rootDir, entries, signal);
+	if (gitIgnored !== null) {
+		for (const entry of entries) {
+			entry.ignored = gitIgnored.has(entry.path);
+		}
+	} else {
+		const fdPath = resolveFdPath();
+		if (fdPath) {
+			const fdIgnoredNames = await detectIgnoredNamesWithFd(
+				targetDir,
+				fdPath,
+				entries.map((entry) => entry.name),
+				signal,
+			);
+			if (fdIgnoredNames !== null) {
+				for (const entry of entries) {
+					entry.ignored = fdIgnoredNames.has(entry.name);
+				}
+			}
+		}
+	}
+
+	return {
+		rootName,
+		path: relPath,
+		entries,
+		truncated,
+	};
+}
+
 function getSlashCommands(pi: ExtensionAPI): SlashCommandRecord[] {
 	const raw = typeof pi.getCommands === "function" ? pi.getCommands() : [];
 	if (!Array.isArray(raw)) return [];
@@ -486,7 +841,8 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
-		const pathname = new URL(req.url ?? "/", `http://${HOST}`).pathname;
+		const url = new URL(req.url ?? "/", `http://${HOST}`);
+		const pathname = url.pathname;
 
 		if (!pathname.startsWith("/api/")) {
 			const file = staticFiles.get(pathname as "/" | "/app.js" | "/style.css");
@@ -543,6 +899,53 @@ export default function (pi: ExtensionAPI) {
 
 		if (pathname === "/api/commands" && req.method === "GET") {
 			json(res, 200, { commands: getSlashCommands(pi) });
+			return;
+		}
+
+		if (pathname === "/api/files" && req.method === "GET") {
+			const rawPath = url.searchParams.get("path") ?? "";
+			const controller = new AbortController();
+			const timeout = setTimeout(() => controller.abort(), PROJECT_FILES_TIMEOUT_MS);
+			timeout.unref();
+			const onClose = () => {
+				if (!res.writableEnded) controller.abort();
+			};
+			res.on("close", onClose);
+			try {
+				const listing = await listProjectDirectory(ctx.cwd, rawPath, controller.signal);
+				if (controller.signal.aborted || res.writableEnded || res.destroyed) return;
+				json(res, 200, listing);
+			} finally {
+				clearTimeout(timeout);
+				res.off("close", onClose);
+			}
+			return;
+		}
+
+		if (pathname === "/api/autocomplete" && req.method === "POST") {
+			const body = await readJson(req);
+			if (typeof body.line !== "string") {
+				throw new HttpError(400, "Autocomplete line is required");
+			}
+			const cursorCol = typeof body.cursorCol === "number" ? body.cursorCol : body.line.length;
+			if (!Number.isInteger(cursorCol) || cursorCol < 0 || cursorCol > body.line.length) {
+				throw new HttpError(400, "Invalid cursorCol");
+			}
+			const controller = new AbortController();
+			const timeout = setTimeout(() => controller.abort(), AUTOCOMPLETE_TIMEOUT_MS);
+			timeout.unref();
+			const onClose = () => {
+				if (!res.writableEnded) controller.abort();
+			};
+			res.on("close", onClose);
+			try {
+				const result = await getAtFileSuggestions(ctx.cwd, body.line, cursorCol, controller.signal);
+				if (controller.signal.aborted || res.writableEnded || res.destroyed) return;
+				json(res, 200, result);
+			} finally {
+				clearTimeout(timeout);
+				res.off("close", onClose);
+			}
 			return;
 		}
 

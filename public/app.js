@@ -7,6 +7,7 @@ const elements = {
 	composer: document.querySelector("#composer"),
 	input: document.querySelector("#message-input"),
 	slashMenu: document.querySelector("#slash-menu"),
+	slashMenuTitle: document.querySelector("#slash-menu-title"),
 	slashMenuList: document.querySelector("#slash-menu-list"),
 	send: document.querySelector("#send-button"),
 	sendLabel: document.querySelector("#send-label"),
@@ -17,9 +18,10 @@ const elements = {
 	onlychatChip: document.querySelector("#onlychat-chip"),
 	model: document.querySelector("#model-name"),
 	thinking: document.querySelector("#thinking-chip"),
-	sessionTitle: document.querySelector("#session-title"),
-	topbarCwd: document.querySelector("#topbar-cwd"),
-	railName: document.querySelector("#rail-session-name"),
+	projectTree: document.querySelector("#project-tree"),
+	projectTreeRoot: document.querySelector("#project-tree-root"),
+	projectTreeEmpty: document.querySelector("#project-tree-empty"),
+	projectTreeRefresh: document.querySelector("#project-tree-refresh"),
 	state: document.querySelector("#session-state"),
 	overviewName: document.querySelector("#overview-name"),
 	overviewId: document.querySelector("#overview-id"),
@@ -114,11 +116,30 @@ let catalogLoaded = false;
 let controlsSignature = "";
 const modelState = { provider: "", id: "", thinkingLevel: "", catalog: { scoped: false, providers: [] } };
 const onlyChatState = { available: false, enabled: false, blockedTools: [] };
+const projectTreeState = {
+	cwd: "",
+	rootName: "",
+	dirs: new Map(),
+	expanded: new Set(),
+	loading: new Set(),
+	errors: new Map(),
+	generation: 0,
+};
 let slashCommands = [];
 let slashMatches = [];
 let slashActiveIndex = 0;
 let slashOpen = false;
 let slashDismissedToken = null;
+let autocompleteMode = null;
+let activeFilePrefix = "";
+let fileSuggestTimer = 0;
+let fileSuggestController = null;
+let fileSuggestSeq = 0;
+const AT_PATH_DELIMITERS = new Set([" ", "\t", '"', "'", "="]);
+const AT_PATH_WRAPPERS = { "(": ")", "[": "]", "{": "}", "<": ">", "`": "`" };
+const AT_SEPARATOR_REGEX = /(?:\s|[，．：；！？（）［］｛｝“”‘’…—])/u;
+const AT_BOUNDARY_END_REGEX = /(?:^|\s|[，．：；！？（）［］｛｝“”‘’…—])$/u;
+const FILE_SUGGEST_DEBOUNCE_MS = 90;
 
 function resolveMessageKey(message, options = {}) {
 	if (message.role === "toolResult") return `tool:${message.toolCallId}`;
@@ -1721,10 +1742,9 @@ function updateStatus(status) {
 	setCopyField("name", sessionName, elements.overviewName, "未命名");
 	setCopyField("id", status.sessionId || "", elements.overviewId, "—");
 	setCopyField("cwd", status.cwd || "", elements.overviewCwd, "—");
-	elements.sessionTitle.textContent = sessionName || "未命名会话";
-	elements.railName.textContent = sessionName || "未命名";
-	elements.topbarCwd.textContent = status.cwd || "";
-	elements.topbarCwd.title = status.cwd || "";
+	if (status.cwd !== undefined) {
+		syncProjectTreeForCwd(status.cwd || "");
+	}
 	if (status.model !== undefined) {
 		modelState.provider = status.model?.provider || "";
 		modelState.id = status.model?.id || "";
@@ -1773,6 +1793,9 @@ function updateComposer() {
 	const hasText = Boolean(elements.input.value.trim());
 	elements.send.disabled = !connected || !hasText;
 	elements.refresh.disabled = !connected;
+	if (elements.projectTreeRefresh) {
+		elements.projectTreeRefresh.disabled = !connected || projectTreeState.loading.has("");
+	}
 	elements.stop.hidden = idle;
 	elements.delivery.hidden = idle;
 	elements.sendLabel.textContent = idle ? "发送" : deliveryMode === "steer" ? "转向" : "排队";
@@ -2000,6 +2023,284 @@ async function applyThinking(level) {
 	}
 }
 
+function createTreeIcon(kind) {
+	const ns = "http://www.w3.org/2000/svg";
+	const svg = document.createElementNS(ns, "svg");
+	svg.setAttribute("viewBox", "0 0 16 16");
+	svg.setAttribute("fill", "none");
+	svg.setAttribute("aria-hidden", "true");
+	svg.classList.add("tree-icon");
+	const path = document.createElementNS(ns, "path");
+	path.setAttribute("stroke", "currentColor");
+	path.setAttribute("stroke-width", "1.35");
+	path.setAttribute("stroke-linecap", "round");
+	path.setAttribute("stroke-linejoin", "round");
+	if (kind === "dir-open") {
+		path.setAttribute("d", "M1.75 4.25A1.25 1.25 0 0 1 3 3h2.9l1.35 1.5H13A1.25 1.25 0 0 1 14.25 5.75V6.5H3.6l-1.35 6H2.1A1.25 1.25 0 0 1 1.75 11.6V4.25Zm1.85 2.25h10.85l-1.15 5.15a1.1 1.1 0 0 1-1.08.85H2.45l1.15-6Z");
+	} else if (kind === "dir") {
+		path.setAttribute("d", "M1.75 4.25A1.25 1.25 0 0 1 3 3h2.9l1.35 1.5H13A1.25 1.25 0 0 1 14.25 5.75v5.5A1.25 1.25 0 0 1 13 12.5H3a1.25 1.25 0 0 1-1.25-1.25v-7Z");
+	} else {
+		path.setAttribute("d", "M4 2.25h5.2L12.5 5.5v8.25A1 1 0 0 1 11.5 14.75h-7.5a1 1 0 0 1-1-1V3.25a1 1 0 0 1 1-1Zm5 0V5.5h3.5");
+	}
+	svg.append(path);
+	return svg;
+}
+
+function appendTreeMeta(fragment, text, depth, isError = false) {
+	const meta = document.createElement("div");
+	meta.className = isError ? "tree-meta is-error" : "tree-meta";
+	meta.style.setProperty("--depth", String(depth));
+	meta.textContent = text;
+	fragment.append(meta);
+}
+
+function appendProjectTreeEntries(fragment, dirPath, depth) {
+	const listing = projectTreeState.dirs.get(dirPath);
+	if (!listing) return;
+	for (const entry of listing.entries) {
+		const ignored = Boolean(entry.ignored);
+		const ignoredHint = ignored ? "（已被 .gitignore 忽略）" : "";
+		if (entry.isDirectory) {
+			const isOpen = projectTreeState.expanded.has(entry.path);
+			const item = document.createElement("div");
+			item.className = ignored ? "tree-item is-dir is-ignored" : "tree-item is-dir";
+			item.setAttribute("role", "treeitem");
+			item.setAttribute("aria-expanded", isOpen ? "true" : "false");
+
+			const row = document.createElement("button");
+			row.type = "button";
+			row.className = isOpen ? "tree-row is-dir is-open" : "tree-row is-dir";
+			row.dataset.treeDir = entry.path;
+			row.style.setProperty("--depth", String(depth));
+			row.title = `${entry.path}/${ignoredHint}`;
+
+			const caret = document.createElement("span");
+			caret.className = "tree-caret";
+			caret.setAttribute("aria-hidden", "true");
+			const name = document.createElement("span");
+			name.className = "tree-name";
+			name.textContent = entry.name;
+			row.append(caret, createTreeIcon(isOpen ? "dir-open" : "dir"), name);
+
+			const insertBtn = document.createElement("button");
+			insertBtn.type = "button";
+			insertBtn.className = "tree-insert";
+			insertBtn.dataset.treeInsert = entry.path;
+			insertBtn.dataset.treeIsDir = "true";
+			insertBtn.textContent = "@";
+			insertBtn.title = `追加 ${formatAtReference(entry.path, true)} 到输入框`;
+			insertBtn.setAttribute("aria-label", `追加 ${entry.path}/ 到输入框`);
+
+			item.append(row, insertBtn);
+			fragment.append(item);
+
+			if (isOpen) {
+				if (projectTreeState.loading.has(entry.path) && !projectTreeState.dirs.has(entry.path)) {
+					appendTreeMeta(fragment, "正在加载…", depth + 1);
+				} else if (projectTreeState.errors.has(entry.path)) {
+					appendTreeMeta(fragment, projectTreeState.errors.get(entry.path), depth + 1, true);
+				} else {
+					const childListing = projectTreeState.dirs.get(entry.path);
+					if (childListing && childListing.entries.length === 0) {
+						appendTreeMeta(fragment, "空目录", depth + 1);
+					} else {
+						appendProjectTreeEntries(fragment, entry.path, depth + 1);
+						if (childListing?.truncated) {
+							appendTreeMeta(fragment, "仅展示前 500 项", depth + 1);
+						}
+					}
+				}
+			}
+		} else {
+			const item = document.createElement("div");
+			item.className = ignored ? "tree-item is-file is-ignored" : "tree-item is-file";
+			item.setAttribute("role", "treeitem");
+
+			const row = document.createElement("button");
+			row.type = "button";
+			row.className = "tree-row is-file";
+			row.dataset.treeInsert = entry.path;
+			row.style.setProperty("--depth", String(depth));
+			row.title = `点击追加 ${formatAtReference(entry.path, false)} 到输入框${ignoredHint}`;
+
+			const spacer = document.createElement("span");
+			spacer.className = "tree-caret-spacer";
+			spacer.setAttribute("aria-hidden", "true");
+			const name = document.createElement("span");
+			name.className = "tree-name";
+			name.textContent = entry.name;
+			row.append(spacer, createTreeIcon("file"), name);
+
+			const hint = document.createElement("span");
+			hint.className = "tree-insert";
+			hint.setAttribute("aria-hidden", "true");
+			hint.textContent = "@";
+
+			item.append(row, hint);
+			fragment.append(item);
+		}
+	}
+}
+
+function renderProjectTree() {
+	if (!elements.projectTree || !elements.projectTreeEmpty) return;
+	const rootLabel = projectTreeState.rootName || (projectTreeState.cwd ? projectTreeState.cwd.split(/[\\/]/).filter(Boolean).pop() || projectTreeState.cwd : "");
+	if (elements.projectTreeRoot) {
+		elements.projectTreeRoot.textContent = rootLabel;
+		elements.projectTreeRoot.title = projectTreeState.cwd || "";
+	}
+	if (elements.projectTreeRefresh) {
+		elements.projectTreeRefresh.disabled = !connected || projectTreeState.loading.has("");
+	}
+
+	const rootListing = projectTreeState.dirs.get("");
+	if (!rootListing) {
+		elements.projectTree.replaceChildren();
+		elements.projectTreeEmpty.hidden = false;
+		if (projectTreeState.errors.has("")) {
+			elements.projectTreeEmpty.textContent = `加载失败：${projectTreeState.errors.get("")}`;
+		} else if (projectTreeState.loading.has("")) {
+			elements.projectTreeEmpty.textContent = "正在加载项目目录…";
+		} else if (!connected) {
+			elements.projectTreeEmpty.textContent = "连接后加载项目目录…";
+		} else {
+			elements.projectTreeEmpty.textContent = "暂无项目目录信息";
+		}
+		return;
+	}
+
+	if (rootListing.entries.length === 0) {
+		elements.projectTree.replaceChildren();
+		elements.projectTreeEmpty.hidden = false;
+		elements.projectTreeEmpty.textContent = "当前目录为空";
+		return;
+	}
+
+	elements.projectTreeEmpty.hidden = true;
+	const fragment = document.createDocumentFragment();
+	appendProjectTreeEntries(fragment, "", 0);
+	if (rootListing.truncated) {
+		appendTreeMeta(fragment, "仅展示前 500 项", 0);
+	}
+	elements.projectTree.replaceChildren(fragment);
+}
+
+async function fetchProjectDirectory(dirPath = "", options = {}) {
+	if (!connected) return;
+	if (!options.force && projectTreeState.dirs.has(dirPath)) return;
+	if (!options.force && projectTreeState.loading.has(dirPath)) return;
+	const gen = options.generation ?? projectTreeState.generation;
+	projectTreeState.loading.add(dirPath);
+	projectTreeState.errors.delete(dirPath);
+	renderProjectTree();
+	try {
+		const query = dirPath ? `?path=${encodeURIComponent(dirPath)}` : "";
+		const listing = await api(`/api/files${query}`);
+		if (gen !== projectTreeState.generation) return;
+		if (typeof listing?.rootName === "string" && listing.rootName) {
+			projectTreeState.rootName = listing.rootName;
+		}
+		projectTreeState.dirs.set(dirPath, {
+			entries: Array.isArray(listing?.entries) ? listing.entries : [],
+			truncated: Boolean(listing?.truncated),
+		});
+	} catch (error) {
+		if (gen !== projectTreeState.generation) return;
+		if (options.pruneMissing && dirPath) {
+			projectTreeState.expanded.delete(dirPath);
+		} else {
+			projectTreeState.errors.set(dirPath, error?.message || "读取目录失败");
+		}
+	} finally {
+		if (gen === projectTreeState.generation) {
+			projectTreeState.loading.delete(dirPath);
+			renderProjectTree();
+		}
+	}
+}
+
+function syncProjectTreeForCwd(nextCwd) {
+	if (nextCwd !== projectTreeState.cwd) {
+		projectTreeState.cwd = nextCwd;
+		projectTreeState.rootName = "";
+		projectTreeState.generation += 1;
+		projectTreeState.dirs.clear();
+		projectTreeState.expanded.clear();
+		projectTreeState.loading.clear();
+		projectTreeState.errors.clear();
+		renderProjectTree();
+		if (connected && nextCwd) {
+			void fetchProjectDirectory("", { force: true, generation: projectTreeState.generation });
+		}
+		return;
+	}
+	if (connected && nextCwd && !projectTreeState.dirs.has("") && !projectTreeState.loading.has("")) {
+		void fetchProjectDirectory("", { generation: projectTreeState.generation });
+	}
+}
+
+async function refreshProjectTree() {
+	if (!connected) return;
+	const expandedPaths = [...projectTreeState.expanded];
+	const gen = ++projectTreeState.generation;
+	projectTreeState.dirs.clear();
+	projectTreeState.loading.clear();
+	projectTreeState.errors.clear();
+	renderProjectTree();
+	await fetchProjectDirectory("", { force: true, generation: gen });
+	if (gen !== projectTreeState.generation) return;
+	if (expandedPaths.length > 0) {
+		await Promise.all(
+			expandedPaths.map((dirPath) => fetchProjectDirectory(dirPath, { force: true, generation: gen, pruneMissing: true })),
+		);
+	}
+}
+
+function formatAtReference(relativePath, isDirectory) {
+	const normalized = relativePath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+	const withSlash = isDirectory ? `${normalized}/` : normalized;
+	const needsQuotes = AT_SEPARATOR_REGEX.test(withSlash) || /["']/.test(withSlash);
+	return needsQuotes ? `@"${withSlash}"` : `@${withSlash}`;
+}
+
+function flashTreeInsertBadge(itemEl) {
+	const badge = itemEl?.querySelector(".tree-insert");
+	if (!badge) return;
+	if (badge._addedTimer) {
+		clearTimeout(badge._addedTimer);
+		badge._addedTimer = 0;
+	}
+	badge.textContent = "✓";
+	badge.classList.add("is-added");
+	badge._addedTimer = setTimeout(() => {
+		badge.textContent = "@";
+		badge.classList.remove("is-added");
+		badge._addedTimer = 0;
+	}, 750);
+}
+
+function insertProjectTreeReference(relativePath, isDirectory, itemEl) {
+	if (!relativePath) return;
+	const ref = formatAtReference(relativePath, isDirectory);
+	insertTextAtCursor(ref, { padSpaces: true, trailingSpace: true, suppressAutocomplete: true });
+	flashTreeInsertBadge(itemEl);
+}
+
+function toggleProjectDirectory(dirPath) {
+	if (!dirPath) return;
+	if (projectTreeState.expanded.has(dirPath)) {
+		projectTreeState.expanded.delete(dirPath);
+		renderProjectTree();
+		return;
+	}
+	projectTreeState.expanded.add(dirPath);
+	if (projectTreeState.dirs.has(dirPath)) {
+		renderProjectTree();
+	} else {
+		void fetchProjectDirectory(dirPath);
+	}
+}
+
 function showComposerError(error) {
 	elements.securityNote.hidden = false;
 	elements.securityNote.classList.add("is-error");
@@ -2030,11 +2331,15 @@ function insertTextAtCursor(text, options = {}) {
 	const start = input.selectionStart ?? value.length;
 	const end = input.selectionEnd ?? value.length;
 	let insertion = text;
+	let advancePastSpace = 0;
 	if (options.padSpaces) {
 		const charBefore = start > 0 ? value[start - 1] : "";
 		const charAfter = end < value.length ? value[end] : "";
 		const leading = charBefore && !/\s/.test(charBefore) ? " " : "";
-		const trailing = charAfter && !/\s/.test(charAfter) ? " " : "";
+		const trailing = (charAfter && !/\s/.test(charAfter)) || (options.trailingSpace && !charAfter) ? " " : "";
+		if (options.trailingSpace && !trailing && (charAfter === " " || charAfter === "\t")) {
+			advancePastSpace = 1;
+		}
 		insertion = `${leading}${text}${trailing}`;
 	}
 	const next = `${value.slice(0, start)}${insertion}${value.slice(end)}`;
@@ -2042,12 +2347,16 @@ function insertTextAtCursor(text, options = {}) {
 		showComposerNotice("粘贴内容超出输入框长度限制", "warning");
 		return;
 	}
-	const caret = start + insertion.length;
+	const caret = start + insertion.length + advancePastSpace;
 	input.value = next;
 	input.focus();
 	input.setSelectionRange(caret, caret);
 	clearComposerError();
-	updateSlashMenu();
+	if (options.suppressAutocomplete) {
+		closeSlashMenu();
+	} else {
+		updateSlashMenu();
+	}
 	updateComposer();
 }
 
@@ -2315,6 +2624,7 @@ async function connect() {
 			if (ownGeneration !== generation) return;
 			connected = false;
 			setConnection("disconnected", "重新连接");
+			if (autocompleteMode === "file") closeSlashMenu();
 			updateComposer();
 			await new Promise((resolve) => setTimeout(resolve, 1200));
 		}
@@ -2384,8 +2694,98 @@ function matchSlashCommands(query, list = slashCommands) {
 	return scored.map((item) => item.cmd);
 }
 
-function closeSlashMenu() {
+function findLastAtDelimiter(text) {
+	let lastDelimiter = -1;
+	let index = 0;
+	for (const ch of text) {
+		index += ch.length;
+		if (AT_PATH_DELIMITERS.has(ch) || AT_SEPARATOR_REGEX.test(ch)) {
+			lastDelimiter = index - 1;
+		}
+	}
+	return lastDelimiter;
+}
+
+function stripLeadingAtWrappers(token) {
+	let result = token;
+	while (result.length > 0) {
+		const closer = AT_PATH_WRAPPERS[result[0]];
+		if (!closer || result.includes(closer, 1)) break;
+		result = result.slice(1);
+	}
+	return result;
+}
+
+function isAtTokenStart(text, index) {
+	let start = index;
+	while (start > 0 && AT_PATH_WRAPPERS[text[start - 1]]) {
+		start -= 1;
+	}
+	return AT_PATH_DELIMITERS.has(text[start - 1] ?? "") || AT_BOUNDARY_END_REGEX.test(text.slice(0, start));
+}
+
+function extractAtPrefixFromLine(textBeforeCursor) {
+	let inQuotes = false;
+	let quoteStart = -1;
+	for (let i = 0; i < textBeforeCursor.length; i += 1) {
+		if (textBeforeCursor[i] === '"') {
+			inQuotes = !inQuotes;
+			if (inQuotes) quoteStart = i;
+		}
+	}
+	if (inQuotes && quoteStart > 0 && textBeforeCursor[quoteStart - 1] === "@") {
+		if (isAtTokenStart(textBeforeCursor, quoteStart - 1)) {
+			return textBeforeCursor.slice(quoteStart - 1);
+		}
+	}
+	const lastDelimiterIndex = findLastAtDelimiter(textBeforeCursor);
+	const rawToken = lastDelimiterIndex === -1 ? textBeforeCursor : textBeforeCursor.slice(lastDelimiterIndex + 1);
+	const token = stripLeadingAtWrappers(rawToken);
+	return token.startsWith("@") ? token : null;
+}
+
+function getAtContext() {
+	const value = elements.input.value;
+	const start = elements.input.selectionStart ?? value.length;
+	const end = elements.input.selectionEnd ?? value.length;
+	if (start !== end || start < 1) return null;
+	const lineStart = value.lastIndexOf("\n", start - 1) + 1;
+	const lineEndRaw = value.indexOf("\n", start);
+	const lineEnd = lineEndRaw === -1 ? value.length : lineEndRaw;
+	const line = value.slice(lineStart, lineEnd);
+	const cursorCol = start - lineStart;
+	const prefix = extractAtPrefixFromLine(line.slice(0, cursorCol));
+	if (!prefix) return null;
+	const prefixStart = lineStart + cursorCol - prefix.length;
+	return {
+		mode: "file",
+		line,
+		cursorCol,
+		lineStart,
+		prefix,
+		token: `file:${prefixStart}:${prefix}`,
+	};
+}
+
+function cancelPendingFileSuggestions() {
+	if (fileSuggestTimer) {
+		clearTimeout(fileSuggestTimer);
+		fileSuggestTimer = 0;
+	}
+	if (fileSuggestController) {
+		fileSuggestController.abort();
+		fileSuggestController = null;
+	}
+	fileSuggestSeq += 1;
+}
+
+function closeSlashMenu(options = {}) {
+	if (options.cancelPending !== false) {
+		cancelPendingFileSuggestions();
+	}
 	slashOpen = false;
+	autocompleteMode = null;
+	activeFilePrefix = "";
 	slashMatches = [];
 	slashActiveIndex = 0;
 	elements.slashMenu.hidden = true;
@@ -2410,6 +2810,9 @@ function setSlashActive(index, scroll = true) {
 }
 
 function renderSlashMenu(prefix = "/") {
+	if (elements.slashMenuTitle) {
+		elements.slashMenuTitle.textContent = "斜杠命令";
+	}
 	elements.slashMenuList.replaceChildren();
 	for (let i = 0; i < slashMatches.length; i += 1) {
 		const cmd = slashMatches[i];
@@ -2449,32 +2852,187 @@ function renderSlashMenu(prefix = "/") {
 	setSlashActive(slashActiveIndex);
 }
 
-function updateSlashMenu() {
+function renderFileMenu() {
+	if (elements.slashMenuTitle) {
+		elements.slashMenuTitle.textContent = "工作目录文件";
+	}
+	elements.slashMenuList.replaceChildren();
+	for (let i = 0; i < slashMatches.length; i += 1) {
+		const item = slashMatches[i];
+		const isDirectory = Boolean(item.isDirectory || item.label?.endsWith("/"));
+		const button = document.createElement("button");
+		button.type = "button";
+		button.className = isDirectory ? "slash-item is-directory" : "slash-item";
+		button.id = `slash-item-${i}`;
+		button.setAttribute("role", "option");
+		button.dataset.index = String(i);
+
+		const name = document.createElement("span");
+		name.className = "slash-name";
+		name.textContent = item.label || item.value;
+		button.append(name);
+
+		const plainLabel = (item.label || "").replace(/\/$/, "");
+		if (item.description && item.description !== plainLabel) {
+			const desc = document.createElement("span");
+			desc.className = "slash-desc";
+			desc.textContent = item.description;
+			desc.title = item.description;
+			button.append(desc);
+		}
+
+		const source = document.createElement("span");
+		source.className = "slash-source";
+		source.textContent = isDirectory ? "目录" : "文件";
+		button.append(source);
+
+		elements.slashMenuList.append(button);
+	}
+	slashOpen = true;
+	elements.slashMenu.hidden = false;
+	elements.input.setAttribute("aria-expanded", "true");
+	setSlashActive(slashActiveIndex);
+}
+
+function scheduleFileSuggestions(atCtx, options = {}) {
+	cancelPendingFileSuggestions();
+	if (autocompleteMode && autocompleteMode !== "file") {
+		closeSlashMenu({ cancelPending: false });
+	}
+	const seq = fileSuggestSeq;
+	const immediate =
+		Boolean(options.immediate) ||
+		atCtx.prefix === "@" ||
+		atCtx.prefix === '@"' ||
+		atCtx.prefix.endsWith("/");
+	const run = async () => {
+		fileSuggestTimer = 0;
+		const controller = new AbortController();
+		fileSuggestController = controller;
+		try {
+			const result = await api("/api/autocomplete", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ line: atCtx.line, cursorCol: atCtx.cursorCol }),
+				signal: controller.signal,
+			});
+			if (seq !== fileSuggestSeq || document.activeElement !== elements.input) return;
+			const currentAt = getAtContext();
+			if (!currentAt || currentAt.line !== atCtx.line || currentAt.cursorCol !== atCtx.cursorCol) return;
+			if (slashDismissedToken !== null && slashDismissedToken === currentAt.token) return;
+			const items = Array.isArray(result?.items) ? result.items : [];
+			const prefix = typeof result?.prefix === "string" ? result.prefix : "";
+			if (!prefix || items.length === 0) {
+				closeSlashMenu({ cancelPending: false });
+				return;
+			}
+			const previousValue = autocompleteMode === "file" ? slashMatches[slashActiveIndex]?.value : null;
+			autocompleteMode = "file";
+			activeFilePrefix = prefix;
+			slashMatches = items;
+			const preservedIndex = previousValue ? items.findIndex((item) => item.value === previousValue) : -1;
+			slashActiveIndex = preservedIndex >= 0 ? preservedIndex : 0;
+			renderFileMenu();
+		} catch (error) {
+			if (error?.name === "AbortError") return;
+			if (seq === fileSuggestSeq && autocompleteMode === "file") {
+				closeSlashMenu({ cancelPending: false });
+			}
+		} finally {
+			if (fileSuggestController === controller) {
+				fileSuggestController = null;
+			}
+		}
+	};
+	if (immediate) {
+		void run();
+	} else {
+		fileSuggestTimer = setTimeout(() => void run(), FILE_SUGGEST_DEBOUNCE_MS);
+	}
+}
+
+function updateSlashMenu(options = {}) {
 	const ctx = getSlashContext();
 	const sourceList = ctx?.mode === "onlychat-arg" ? ONLYCHAT_ARG_COMPLETIONS : slashCommands;
-	if (!ctx || !sourceList.length) {
+	if (ctx && sourceList.length) {
+		cancelPendingFileSuggestions();
+		if (slashDismissedToken !== null && slashDismissedToken === ctx.token) {
+			closeSlashMenu();
+			return;
+		}
+		slashDismissedToken = null;
+		const previousName = autocompleteMode === ctx.mode ? slashMatches[slashActiveIndex]?.name : null;
+		const nextMatches = matchSlashCommands(ctx.query, sourceList);
+		if (!nextMatches.length) {
+			closeSlashMenu();
+			return;
+		}
+		autocompleteMode = ctx.mode;
+		activeFilePrefix = "";
+		slashMatches = nextMatches;
+		const preservedIndex = previousName ? nextMatches.findIndex((item) => item.name === previousName) : -1;
+		slashActiveIndex = preservedIndex >= 0 ? preservedIndex : 0;
+		renderSlashMenu(ctx.mode === "onlychat-arg" ? "/onlychat " : "/");
+		return;
+	}
+
+	const atCtx = connected ? getAtContext() : null;
+	if (!atCtx) {
 		if (!ctx) slashDismissedToken = null;
 		closeSlashMenu();
 		return;
 	}
-	if (slashDismissedToken !== null && slashDismissedToken === ctx.token) {
+	if (slashDismissedToken !== null && slashDismissedToken === atCtx.token) {
 		closeSlashMenu();
 		return;
 	}
 	slashDismissedToken = null;
-	const previousName = slashMatches[slashActiveIndex]?.name;
-	const nextMatches = matchSlashCommands(ctx.query, sourceList);
-	if (!nextMatches.length) {
-		closeSlashMenu();
-		return;
+	scheduleFileSuggestions(atCtx, options);
+}
+
+function applyFileCompletion(index = slashActiveIndex) {
+	const item = slashMatches[index];
+	const atCtx = getAtContext();
+	if (!item || !atCtx) return false;
+	const current = elements.input.value;
+	const cursorPos = atCtx.lineStart + atCtx.cursorCol;
+	let prefix = activeFilePrefix || atCtx.prefix;
+	let replaceStart = cursorPos - prefix.length;
+	if (replaceStart < atCtx.lineStart || current.slice(replaceStart, cursorPos) !== prefix) {
+		prefix = atCtx.prefix;
+		replaceStart = cursorPos - prefix.length;
 	}
-	slashMatches = nextMatches;
-	const preservedIndex = previousName ? nextMatches.findIndex((item) => item.name === previousName) : -1;
-	slashActiveIndex = preservedIndex >= 0 ? preservedIndex : 0;
-	renderSlashMenu(ctx.mode === "onlychat-arg" ? "/onlychat " : "/");
+	if (replaceStart < atCtx.lineStart) return false;
+
+	const before = current.slice(0, replaceStart);
+	const afterCursor = current.slice(cursorPos);
+	const isQuotedPrefix = prefix.startsWith('@"');
+	const hasTrailingQuote = item.value.endsWith('"');
+	const adjustedAfter = isQuotedPrefix && hasTrailingQuote && afterCursor.startsWith('"') ? afterCursor.slice(1) : afterCursor;
+	const isDirectory = Boolean(item.isDirectory || item.label?.endsWith("/"));
+	const hasFollowingSpace = !isDirectory && (adjustedAfter.startsWith(" ") || adjustedAfter.startsWith("\t"));
+	const suffix = isDirectory || hasFollowingSpace ? "" : " ";
+	const next = `${before}${item.value}${suffix}${adjustedAfter}`;
+	if (next.length > elements.input.maxLength) return false;
+
+	const cursorOffset = isDirectory && hasTrailingQuote ? item.value.length - 1 : item.value.length;
+	const caret = before.length + cursorOffset + (isDirectory ? 0 : 1);
+	elements.input.value = next;
+	elements.input.focus();
+	elements.input.setSelectionRange(caret, caret);
+	slashDismissedToken = null;
+	closeSlashMenu();
+	updateComposer();
+	if (isDirectory) {
+		updateSlashMenu({ immediate: true });
+	}
+	return true;
 }
 
 function applySlashCommand(index = slashActiveIndex) {
+	if (autocompleteMode === "file") {
+		return applyFileCompletion(index);
+	}
 	const command = slashMatches[index];
 	const ctx = getSlashContext();
 	if (!command || !ctx) return false;
@@ -2496,8 +3054,12 @@ function applySlashCommand(index = slashActiveIndex) {
 	return true;
 }
 
-elements.input.addEventListener("input", () => {
+elements.input.addEventListener("input", (event) => {
 	clearComposerError();
+	if (!event.isComposing) updateSlashMenu();
+	updateComposer();
+});
+elements.input.addEventListener("compositionend", () => {
 	updateSlashMenu();
 	updateComposer();
 });
@@ -2532,7 +3094,7 @@ elements.input.addEventListener("keydown", (event) => {
 		}
 		if (event.key === "Escape") {
 			event.preventDefault();
-			slashDismissedToken = getSlashContext()?.token ?? null;
+			slashDismissedToken = autocompleteMode === "file" ? getAtContext()?.token ?? null : getSlashContext()?.token ?? null;
 			closeSlashMenu();
 			return;
 		}
@@ -2624,6 +3186,21 @@ elements.delivery.addEventListener("click", (event) => {
 elements.onlychatToggle.addEventListener("click", () => void setOnlyChatEnabled(!onlyChatState.enabled));
 elements.onlychatChip.addEventListener("click", () => void setOnlyChatEnabled(false));
 elements.railNoticesClear.addEventListener("click", () => clearComposerNotice());
+elements.projectTree?.addEventListener("click", (event) => {
+	const insertTarget = event.target.closest("[data-tree-insert]");
+	if (insertTarget && elements.projectTree.contains(insertTarget)) {
+		insertProjectTreeReference(
+			insertTarget.dataset.treeInsert,
+			insertTarget.dataset.treeIsDir === "true",
+			insertTarget.closest(".tree-item"),
+		);
+		return;
+	}
+	const dirButton = event.target.closest("button[data-tree-dir]");
+	if (!dirButton || !elements.projectTree.contains(dirButton)) return;
+	toggleProjectDirectory(dirButton.dataset.treeDir);
+});
+elements.projectTreeRefresh?.addEventListener("click", () => void refreshProjectTree());
 elements.providerSelect.addEventListener("change", () => {
 	const provider = elements.providerSelect.value;
 	const models = modelsOf(provider);
@@ -2671,5 +3248,6 @@ if (initialToken) token = initialToken;
 renderModelControls();
 renderOnlyChat();
 renderRailNotices();
+renderProjectTree();
 updateComposer();
 void connect();
